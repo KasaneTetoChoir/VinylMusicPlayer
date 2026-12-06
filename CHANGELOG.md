@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.11.0-rev6] - 2026-12-07
+
+### Features & Improvements
+
+* **Audio & Playback**:
+  * Enable hardware Audio Offload (with automatic offload scheduling) on ExoPlayer to reduce screen-off CPU wakeups and `WakeLockManager` hold time
+  * Switch ReplayGain to a hybrid strategy on both ExoPlayer and native `MultiPlayer`: apply attenuation (`<= 0 dB`) directly via hardware `AudioTrack.setVolume()` so offload stays active, and only attach `DynamicsProcessing` on demand for positive gain (`> 0 dB`)
+  * Disable `DynamicsProcessing` when paused and release it on stop/release/session change so paused playback does not block system-wide audio offload
+
 ## [1.11.0-rev5] - 2026-11-24
 
 ### Fixes & Improvements
