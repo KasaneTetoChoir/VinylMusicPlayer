@@ -19,6 +19,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -50,6 +51,7 @@ public class ExoPlayerPlayback implements Playback {
 
     @Nullable
     private DynamicsProcessing mDynamicsProcessing;
+    private int dynamicsProcessingSessionId = C.AUDIO_SESSION_ID_UNSET;
 
     private volatile boolean mIsInitialized = false;
     private volatile boolean isPlaying = false;
@@ -58,6 +60,7 @@ public class ExoPlayerPlayback implements Playback {
     private volatile long lastPositionTimeMs = 0;
     private volatile int audioSessionId = 0;
 
+    private boolean offloadEnabled = true;
     private float duckingFactor = 1.0f;
     private float replaygain = Float.NaN;
 
@@ -71,7 +74,7 @@ public class ExoPlayerPlayback implements Playback {
         this.playbackHandler = new Handler(playbackLooper);
 
         final DefaultRenderersFactory renderersFactory = new DefaultRenderersFactory(context)
-                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER);
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON);
 
         final AudioAttributes audioAttributes = new AudioAttributes.Builder()
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -89,6 +92,21 @@ public class ExoPlayerPlayback implements Playback {
                 .setAudioAttributes(audioAttributes, false)
                 .setWakeMode(C.WAKE_MODE_LOCAL)
                 .build();
+
+        runOnPlaybackThread(() -> {
+            applyAudioOffloadMode(true);
+            exoPlayer.addAudioOffloadListener(new ExoPlayer.AudioOffloadListener() {
+                @Override
+                public void onSleepingForOffloadChanged(boolean sleepingForOffload) {
+                    Log.d(TAG, "onSleepingForOffloadChanged: " + sleepingForOffload);
+                }
+
+                @Override
+                public void onOffloadedPlayback(boolean isOffloadedPlayback) {
+                    Log.d(TAG, "onOffloadedPlayback: " + isOffloadedPlayback);
+                }
+            });
+        });
 
         exoPlayer.addListener(new Player.Listener() {
             @Override
@@ -127,6 +145,14 @@ public class ExoPlayerPlayback implements Playback {
                 lastPositionTimeMs = SystemClock.elapsedRealtime();
                 if (stateChanged && callbacks != null) {
                     callbacks.onPlayStateChanged();
+                }
+            }
+
+            @Override
+            public void onAudioSessionIdChanged(int newAudioSessionId) {
+                audioSessionId = newAudioSessionId;
+                if (!Float.isNaN(replaygain) && replaygain > 0.0f) {
+                    updateVolume();
                 }
             }
 
@@ -245,6 +271,9 @@ public class ExoPlayerPlayback implements Playback {
                     lastPositionTimeMs = SystemClock.elapsedRealtime();
                     exoPlayer.seekTo(0);
                 }
+                if (!Float.isNaN(replaygain) && replaygain > 0.0f) {
+                    setDynamicsProcessingEnabled(true);
+                }
                 exoPlayer.play();
             } catch (Exception e) {
                 Log.e(TAG, "start error", e);
@@ -261,6 +290,7 @@ public class ExoPlayerPlayback implements Playback {
         isPlaying = false;
         mIsInitialized = false;
         runOnPlaybackThread(() -> {
+            releaseDynamicsProcessing();
             try {
                 exoPlayer.stop();
                 exoPlayer.clearMediaItems();
@@ -276,10 +306,7 @@ public class ExoPlayerPlayback implements Playback {
         mIsInitialized = false;
         runOnPlaybackThread(() -> {
             stop();
-            if (mDynamicsProcessing != null) {
-                mDynamicsProcessing.release();
-                mDynamicsProcessing = null;
-            }
+            releaseDynamicsProcessing();
             try {
                 exoPlayer.release();
             } catch (Exception e) {
@@ -304,6 +331,7 @@ public class ExoPlayerPlayback implements Playback {
             } catch (Exception e) {
                 Log.e(TAG, "pause error", e);
             }
+            setDynamicsProcessingEnabled(false);
         });
     }
 
@@ -372,36 +400,93 @@ public class ExoPlayerPlayback implements Playback {
         });
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.P)
-    private void applyReplayGainOnDynamicsProcessing() {
-        if (Float.isNaN(replaygain)) {
-            if (mDynamicsProcessing != null) {
-                mDynamicsProcessing.release();
-                mDynamicsProcessing = null;
+    private void applyAudioOffloadMode(boolean enable) {
+        final AudioOffloadPreferences audioOffloadPreferences = new AudioOffloadPreferences.Builder()
+                .setAudioOffloadMode(enable
+                        ? AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+                        : AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+                .setIsGaplessSupportRequired(false)
+                .setIsSpeedChangeSupportRequired(false)
+                .build();
+        exoPlayer.setTrackSelectionParameters(
+                exoPlayer.getTrackSelectionParameters()
+                        .buildUpon()
+                        .setAudioOffloadPreferences(audioOffloadPreferences)
+                        .build());
+        offloadEnabled = enable;
+    }
+
+    private void setDynamicsProcessingEnabled(boolean enabled) {
+        if (mDynamicsProcessing != null) {
+            try {
+                mDynamicsProcessing.setEnabled(enabled);
+            } catch (final RuntimeException error) {
+                OopsHandler.collectStackTrace(error);
             }
-        } else {
-            if (mDynamicsProcessing == null) {
-                mDynamicsProcessing = new DynamicsProcessing(getAudioSessionId());
-                mDynamicsProcessing.setEnabled(true);
-            }
-            mDynamicsProcessing.setInputGainAllChannelsTo(replaygain);
         }
     }
 
+    private void releaseDynamicsProcessing() {
+        if (mDynamicsProcessing != null) {
+            try {
+                mDynamicsProcessing.setEnabled(false);
+                mDynamicsProcessing.release();
+            } catch (final RuntimeException error) {
+                OopsHandler.collectStackTrace(error);
+            } finally {
+                mDynamicsProcessing = null;
+                dynamicsProcessingSessionId = C.AUDIO_SESSION_ID_UNSET;
+            }
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.P)
+    private void applyReplayGainOnDynamicsProcessing() {
+        final int sessionId = getAudioSessionId();
+        if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) {
+            return;
+        }
+        if (mDynamicsProcessing != null && dynamicsProcessingSessionId != sessionId) {
+            releaseDynamicsProcessing();
+        }
+        if (mDynamicsProcessing == null) {
+            mDynamicsProcessing = new DynamicsProcessing(sessionId);
+            dynamicsProcessingSessionId = sessionId;
+        }
+        mDynamicsProcessing.setInputGainAllChannelsTo(replaygain);
+        mDynamicsProcessing.setEnabled(isPlaying);
+    }
+
     private void updateVolume() {
+        final boolean needsPositiveGain = !Float.isNaN(replaygain) && replaygain > 0.0f;
         float volume = 1.0f;
 
-        if (!Float.isNaN(replaygain)) {
-            float rgResult = ((float) Math.pow(10.0, (replaygain / 20.0)));
-            volume = Math.max(0.0F, Math.min(1.0F, rgResult));
-        }
-
-        if (App.DYNAMICS_PROCESSING_AVAILABLE) {
+        if (needsPositiveGain && App.DYNAMICS_PROCESSING_AVAILABLE) {
+            // Positive ReplayGain (> 0 dB) requires DynamicsProcessing, which is non-offloadable.
+            // Explicitly disable audio offload first so ExoPlayer switches cleanly to the mixer path.
+            if (offloadEnabled) {
+                applyAudioOffloadMode(false);
+            }
             try {
                 applyReplayGainOnDynamicsProcessing();
                 volume = 1.0f;
             } catch (final RuntimeException error) {
                 OopsHandler.collectStackTrace(error);
+                releaseDynamicsProcessing();
+                if (!offloadEnabled) {
+                    applyAudioOffloadMode(true);
+                }
+            }
+        } else {
+            // Attenuation (<= 0 dB) or ReplayGain disabled:
+            // Release DynamicsProcessing so AudioTrack.setVolume() can run inside hardware offload.
+            releaseDynamicsProcessing();
+            if (!offloadEnabled) {
+                applyAudioOffloadMode(true);
+            }
+            if (!Float.isNaN(replaygain)) {
+                float rgResult = ((float) Math.pow(10.0, (replaygain / 20.0)));
+                volume = Math.max(0.0F, Math.min(1.0F, rgResult));
             }
         }
 

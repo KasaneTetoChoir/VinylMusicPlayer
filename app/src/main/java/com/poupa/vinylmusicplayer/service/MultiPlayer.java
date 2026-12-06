@@ -33,6 +33,7 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
 
     @Nullable
     private DynamicsProcessing mDynamicsProcessing;
+    private int mDynamicsProcessingSessionId = 0;
 
     private final Context context;
     @Nullable
@@ -177,6 +178,9 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
      */
     @Override
     public void start() {
+        if (!Float.isNaN(replaygain) && replaygain > 0.0f) {
+            setDynamicsProcessingEnabled(true);
+        }
         try {
             mCurrentMediaPlayer.start();
         } catch (IllegalStateException e) {
@@ -189,6 +193,7 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
      */
     @Override
     public void stop() {
+        releaseDynamicsProcessing();
         mCurrentMediaPlayer.reset();
         mIsInitialized = false;
     }
@@ -203,10 +208,7 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
         if (mNextMediaPlayer != null) {
             mNextMediaPlayer.release();
         }
-        if (mDynamicsProcessing != null) {
-            mDynamicsProcessing.release();
-            mDynamicsProcessing = null;
-        }
+        releaseDynamicsProcessing();
     }
 
     /**
@@ -219,6 +221,7 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
         } catch (IllegalStateException e) {
             e.printStackTrace();
         }
+        setDynamicsProcessingEnabled(false);
     }
 
     /**
@@ -335,38 +338,58 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
         updateVolume();
     }
 
-    @RequiresApi(api = Build.VERSION_CODES.P)
-    private void applyReplayGainOnDynamicsProcessing() {
-        if (Float.isNaN(replaygain)) {
-            if (mDynamicsProcessing != null) {
-                mDynamicsProcessing.release();
-                mDynamicsProcessing = null;
+    private void setDynamicsProcessingEnabled(boolean enabled) {
+        if (mDynamicsProcessing != null) {
+            try {
+                mDynamicsProcessing.setEnabled(enabled);
+            } catch (final RuntimeException error) {
+                OopsHandler.collectStackTrace(error);
             }
-        } else {
-            if (mDynamicsProcessing == null) {
-                mDynamicsProcessing = new DynamicsProcessing(mCurrentMediaPlayer.getAudioSessionId());
-                mDynamicsProcessing.setEnabled(true);
-            }
-
-            // setInputGainAllChannelsTo uses a dB scale
-            mDynamicsProcessing.setInputGainAllChannelsTo(replaygain);
         }
     }
 
-    private void updateVolume() {
-        float volume = 1.0f;
+    private void releaseDynamicsProcessing() {
+        if (mDynamicsProcessing != null) {
+            try {
+                mDynamicsProcessing.setEnabled(false);
+                mDynamicsProcessing.release();
+            } catch (final RuntimeException error) {
+                OopsHandler.collectStackTrace(error);
+            } finally {
+                mDynamicsProcessing = null;
+                mDynamicsProcessingSessionId = 0;
+            }
+        }
+    }
 
-        if (!Float.isNaN(replaygain)) {
-            // setVolume uses a linear scale
-            float rgResult = ((float) Math.pow(10.0, (replaygain / 20.0)));
-            volume = Math.max(0.0F, Math.min(1.0F, rgResult));
+    @RequiresApi(api = Build.VERSION_CODES.P)
+    private void applyReplayGainOnDynamicsProcessing() {
+        final int sessionId = mCurrentMediaPlayer.getAudioSessionId();
+        if (sessionId == 0) {
+            return;
+        }
+        if (mDynamicsProcessing != null && mDynamicsProcessingSessionId != sessionId) {
+            releaseDynamicsProcessing();
+        }
+        if (mDynamicsProcessing == null) {
+            mDynamicsProcessing = new DynamicsProcessing(sessionId);
+            mDynamicsProcessingSessionId = sessionId;
         }
 
-        if (App.DYNAMICS_PROCESSING_AVAILABLE) {
+        // setInputGainAllChannelsTo uses a dB scale
+        mDynamicsProcessing.setInputGainAllChannelsTo(replaygain);
+        mDynamicsProcessing.setEnabled(isPlaying());
+    }
+
+    private void updateVolume() {
+        final boolean needsPositiveGain = !Float.isNaN(replaygain) && replaygain > 0.0f;
+        float volume = 1.0f;
+
+        if (needsPositiveGain && App.DYNAMICS_PROCESSING_AVAILABLE) {
             try {
                 applyReplayGainOnDynamicsProcessing();
 
-                // DynamicsProcessing is in charge of replay gain, revert volume to 100%
+                // DynamicsProcessing is in charge of positive replay gain, revert volume to 100%
                 volume = 1.0f;
             } catch (final RuntimeException error) {
                 // This can happen with:
@@ -374,7 +397,16 @@ public class MultiPlayer implements Playback, MediaPlayer.OnErrorListener, Media
                 // - RuntimeException: AudioEffect: set/get parameter error
                 // Fallback to volume modification in this case
                 OopsHandler.collectStackTrace(error);
-                //SafeToast.show(App.getStaticContext(), "Could not apply replay gain using DynamicsProcessing");
+                releaseDynamicsProcessing();
+            }
+        } else {
+            // Attenuation (<= 0 dB) or ReplayGain disabled:
+            // Release DynamicsProcessing so AudioTrack.setVolume() can run inside hardware offload.
+            releaseDynamicsProcessing();
+            if (!Float.isNaN(replaygain)) {
+                // setVolume uses a linear scale
+                float rgResult = ((float) Math.pow(10.0, (replaygain / 20.0)));
+                volume = Math.max(0.0F, Math.min(1.0F, rgResult));
             }
         }
 
